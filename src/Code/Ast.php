@@ -146,6 +146,17 @@ final class Ast
         };
     }
 
+    /**
+     * The name of a property of the current object: "title" for $this->title.
+     */
+    public static function ownProperty(?Node $node): ?string
+    {
+        return ($node instanceof Expr\PropertyFetch || $node instanceof Expr\NullsafePropertyFetch)
+            && $node->var instanceof Expr\Variable && $node->var->name === 'this' && $node->name instanceof Identifier
+            ? $node->name->toString()
+            : null;
+    }
+
     public static function isFalse(?Node $node): bool
     {
         return ($node instanceof Expr\ConstFetch && strtolower($node->name->toString()) === 'false')

@@ -83,6 +83,14 @@ final class Taint
     /** Request methods that return every submitted field. */
     private const array UNFILTERED = ['all', 'input', 'post', 'json', 'except', 'collect', 'getpayload'];
 
+    /** Methods of an uploaded file that return something the server made up. */
+    private const array SAFE_FILE_METHODS = [
+        'getrealpath', 'getpathname', 'getfilename', 'hashname', 'guessextension', 'extension', 'getmimetype', 'getsize', 'temporaryurl', 'store', 'storepublicly',
+    ];
+
+    /** Methods of a Livewire component that return its public properties. */
+    private const array PROPERTY_METHODS = ['all', 'only', 'except', 'validate', 'validateonly', 'pull'];
+
     /** Fluent methods that end a tainted chain with a safe value. */
     private const array SANITIZING_METHODS = [
         'tointeger', 'tofloat', 'toboolean', 'isempty', 'isnotempty', 'length', 'count', 'has', 'filled',
@@ -100,6 +108,9 @@ final class Taint
      */
     private array $frames = [];
 
+    /** @var list<?LivewireClass> the classes being walked, innermost last; null for other classes */
+    private array $classes = [];
+
     private ?Standard $printer = null;
 
     public function __construct()
@@ -114,6 +125,7 @@ final class Taint
 
         $this->scopes = [$state];
         $this->frames = [];
+        $this->classes = [];
     }
 
     public function enterFunction(Node\FunctionLike $function): void
@@ -136,6 +148,20 @@ final class Taint
             }
         }
 
+        if ($function instanceof Stmt\ClassMethod && ($livewire = $this->livewire()) !== null) {
+            foreach ($livewire->isMount($function) ? $livewire->url : $livewire->input as $property) {
+                $scope->tainted['this->'.$property] = Sink::ALL;
+            }
+
+            foreach ($livewire->safe as $property) {
+                $scope->dynamic['this->'.$property] = 0;
+            }
+
+            foreach ($livewire->inputParameters($function) as $parameter) {
+                $scope->tainted[$parameter] = Sink::ALL;
+            }
+        }
+
         $this->scopes[] = $scope;
     }
 
@@ -153,6 +179,10 @@ final class Taint
      */
     public function enter(Node $node): void
     {
+        if ($node instanceof Stmt\ClassLike) {
+            $this->classes[] = LivewireClass::from($node);
+        }
+
         if ($node instanceof Stmt\Foreach_ && ($sinks = $this->taint($node->expr)) !== 0) {
             foreach ([$node->keyVar, $node->valueVar] as $target) {
                 if ($target !== null) {
@@ -181,6 +211,14 @@ final class Taint
      */
     public function leave(Node $node): void
     {
+        if ($node instanceof Stmt\ClassLike) {
+            array_pop($this->classes);
+        }
+
+        if ($node instanceof Expr\MethodCall && $this->livewire() !== null) {
+            $this->validateProperties($node);
+        }
+
         if ($node instanceof Expr\Assign || $node instanceof Expr\AssignRef) {
             $this->assign($node->var, $node->expr, append: false);
         } elseif ($node instanceof Expr\AssignOp) {
@@ -202,6 +240,35 @@ final class Taint
             $this->isLoop($node) => $this->closeFrame(skippable: ! $node instanceof Stmt\Do_),
             default => null,
         };
+    }
+
+    /**
+     * $this->validate() checks the component's properties, and
+     * $this->validateOnly('name') one of them.
+     */
+    private function validateProperties(Expr\MethodCall $node): void
+    {
+        $method = Ast::methodName($node);
+
+        if (! $node->var instanceof Expr\Variable || $node->var->name !== 'this' || ! in_array($method, ['validate', 'validateonly'], true)) {
+            return;
+        }
+
+        $only = Ast::arg($node, 0, 'field');
+
+        foreach ($this->livewire()->input ?? [] as $property) {
+            if ($method === 'validate' || ($only instanceof Scalar\String_ && $only->value === $property)) {
+                $this->state()->validated['this->'.$property] = true;
+            }
+        }
+    }
+
+    /**
+     * The Livewire class being walked, if it is one.
+     */
+    private function livewire(): ?LivewireClass
+    {
+        return $this->classes[count($this->classes) - 1] ?? null;
     }
 
     private function openFrame(Node $node, ?Expr $condition = null): void
@@ -402,13 +469,13 @@ final class Taint
     }
 
     /**
-     * $x, also as (string) $x, strtolower($x) or ($x = ...).
+     * $x or $this->x, also as (string) $x, strtolower($x) or ($x = ...).
      */
     private function testedVariable(?Expr $node): ?string
     {
         return match (true) {
             $node === null => null,
-            $node instanceof Expr\Variable => is_string($node->name) ? $node->name : null,
+            ($name = $this->variableName($node)) !== null => $name,
             $node instanceof Expr\Cast\String_ => $this->testedVariable($node->expr),
             $node instanceof Expr\Assign => $this->testedVariable($node->var),
             in_array(Ast::functionName($node), ['strtolower', 'strtoupper', 'mb_strtolower', 'mb_strtoupper', 'trim'], true) => $this->testedVariable(Ast::arg($node, 0)),
@@ -451,7 +518,9 @@ final class Taint
                 default => $this->state()->tainted[$node->name] ?? 0,
             },
             $node instanceof Expr\ArrayDimFetch => $this->dimFetchTaint($node),
-            $node instanceof Expr\PropertyFetch, $node instanceof Expr\NullsafePropertyFetch => $this->isRequest($node->var) ? Sink::ALL : $this->taint($node->var),
+            $node instanceof Expr\PropertyFetch, $node instanceof Expr\NullsafePropertyFetch => $this->isRequest($node->var)
+                ? Sink::ALL
+                : $this->state()->tainted[(string) $this->variableName($node)] ?? $this->taint($node->var),
             $node instanceof Expr\FuncCall => $this->funcCallTaint($node),
             $node instanceof Expr\MethodCall, $node instanceof Expr\NullsafeMethodCall => $this->methodCallTaint($node),
             $node instanceof Expr\StaticCall => $this->staticCallTaint($node),
@@ -485,8 +554,9 @@ final class Taint
             return in_array(Ast::methodName($node), ['all', 'except'], true);
         }
 
-        return $node instanceof Expr\Variable && is_string($node->name)
-            && (in_array($node->name, ['_POST', '_REQUEST', '_GET'], true) || isset($this->state()->unfiltered[$node->name]));
+        $name = $this->variableName($node);
+
+        return $name !== null && (in_array($name, ['_POST', '_REQUEST', '_GET'], true) || isset($this->state()->unfiltered[$name]));
     }
 
     /**
@@ -497,7 +567,7 @@ final class Taint
     public function isValidated(?Node $node): bool
     {
         return match (true) {
-            $node instanceof Expr\Variable => is_string($node->name) && isset($this->state()->validated[$node->name]),
+            ($name = $this->variableName($node)) !== null => isset($this->state()->validated[$name]),
             $node instanceof Expr\ArrayDimFetch => $this->isValidated($node->var),
             $node instanceof Expr\BinaryOp\Coalesce => $this->isValidated($node->left) && ! $this->isTainted($node->right),
             $node instanceof Expr\Cast => $this->isValidated($node->expr),
@@ -530,7 +600,7 @@ final class Taint
             $node instanceof Scalar\MagicConst, $node instanceof Node\InterpolatedStringPart => 0,
             $node instanceof Expr\ConstFetch, $node instanceof Expr\ClassConstFetch => 0,
             $node instanceof Expr\Cast\Int_, $node instanceof Expr\Cast\Double, $node instanceof Expr\Cast\Bool_ => 0,
-            $node instanceof Expr\Variable => is_string($node->name) ? $this->state()->dynamic[$node->name] ?? Sink::ALL : Sink::ALL,
+            ($name = $this->variableName($node)) !== null => $this->state()->dynamic[$name] ?? Sink::ALL,
             $node instanceof Expr\BinaryOp\Concat, $node instanceof Expr\BinaryOp\Coalesce => $this->dynamic($node->left) | $this->dynamic($node->right),
             $node instanceof Expr\Ternary => $this->dynamic($node->if ?? $node->cond) | $this->dynamic($node->else),
             $node instanceof Scalar\InterpolatedString => array_reduce($node->parts, fn (int $sinks, Node $part) => $sinks | $this->dynamic($part), 0),
@@ -573,7 +643,7 @@ final class Taint
     public function isRequest(?Node $node): bool
     {
         return match (true) {
-            $node instanceof Expr\Variable => is_string($node->name) && isset($this->state()->requests[$node->name]),
+            ($name = $this->variableName($node)) !== null && isset($this->state()->requests[$name]) => true,
             $node instanceof Expr\FuncCall => Ast::functionName($node) === 'request' && $node->args === [],
             $node instanceof Expr\PropertyFetch => $node->name instanceof Node\Identifier && $node->name->toString() === 'request',
             $node instanceof Expr\StaticCall => Ast::className($node) === 'Request' && Ast::methodName($node) === 'instance',
@@ -671,6 +741,15 @@ final class Taint
             return in_array($method, self::SOURCE_METHODS, true) ? Sink::ALL : 0;
         }
 
+        if (in_array($method, self::SAFE_FILE_METHODS, true)) {
+            return 0;
+        }
+
+        // $this->all() and $this->validate() return what the browser put in the properties.
+        if ($node->var instanceof Expr\Variable && $node->var->name === 'this') {
+            return in_array($method, self::PROPERTY_METHODS, true) && ($this->livewire()->input ?? []) !== [] ? Sink::ALL : 0;
+        }
+
         // Fluent chains on tainted values (Stringable, Collection...) stay tainted.
         return $this->taint($node->var);
     }
@@ -720,7 +799,7 @@ final class Taint
         $state = $this->state();
 
         // $x .= $value and $x['key'] = $value add to what $x already holds.
-        if ($append || ! $target instanceof Expr\Variable) {
+        if ($append || $this->variableName($target) === null) {
             $sinks |= $state->tainted[$name] ?? 0;
             $state->dynamic[$name] = $dynamic | ($state->dynamic[$name] ?? Sink::ALL);
         } else {
@@ -779,7 +858,21 @@ final class Taint
             $node = $node->var;
         }
 
-        return $node instanceof Expr\Variable && is_string($node->name) ? $node->name : null;
+        return $this->variableName($node);
+    }
+
+    /**
+     * What a variable is tracked as: "x" for $x, "this->x" for $this->x.
+     */
+    private function variableName(?Node $node): ?string
+    {
+        if ($node instanceof Expr\Variable) {
+            return is_string($node->name) ? $node->name : null;
+        }
+
+        $property = Ast::ownProperty($node);
+
+        return $property === null ? null : 'this->'.$property;
     }
 
     private function isRequestType(?Node $type): bool

@@ -4,6 +4,7 @@ namespace Siberfx\RiskAnalyzer\Code;
 
 /**
  * What is known about the local variables at one point in a function.
+ * Properties of the current object are kept under "this->name".
  */
 final class FlowState
 {

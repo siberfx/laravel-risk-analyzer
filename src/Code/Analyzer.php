@@ -42,13 +42,9 @@ final class Analyzer
         $findings = [];
 
         foreach ($context->files(['.php']) as $path) {
-            if (str_ends_with($path, '.blade.php')) {
-                continue;
-            }
-
             $source = $context->read($path);
 
-            if ($source === null) {
+            if ($source === null || (str_ends_with($path, '.blade.php') && ! $this->isSingleFileComponent($source))) {
                 continue;
             }
 
@@ -66,6 +62,15 @@ final class Analyzer
         }
 
         return $findings;
+    }
+
+    /**
+     * Livewire 4 and Volt components keep their class in a PHP block at the
+     * top of the view. Other Blade files are left to the Blade rule.
+     */
+    private function isSingleFileComponent(string $source): bool
+    {
+        return preg_match('/^\s*<\?php\b(?:(?!\?>).)*?\bnew\b(?:(?!\?>|;).)*?\bclass\s+extends\s+[\w\\\\]+/s', $source) === 1;
     }
 
     /**

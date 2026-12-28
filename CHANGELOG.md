@@ -2,6 +2,22 @@
 
 All notable changes to this package are documented here.
 
+## [2.12.0] - 2026-12-28
+
+Livewire apps can get new findings with this release, mostly `orderBy($this->sortField)` with a column the visitor can choose.
+
+### Added
+- **Livewire support.** The browser can set public properties and call public actions with any arguments, so the PHP rules now treat these as input:
+  - public properties of components and form objects that can hold text. `#[Locked]`, `int`/`float`/`bool`, enum and model properties are not input. `#[Url]` properties are, also when locked and in `mount()`, because Livewire fills them from the query string.
+  - parameters of public actions and event listeners, and values passed to `updating`/`updated` hooks.
+  - `$this->all()`, `$this->only()` and `$this->validate()`.
+  - `$this->validate()` and `$this->validateOnly('name')` make a property safe as a column name, like `$request->validate()`.
+- Class-based single-file components (Livewire 4 and Volt) in `.blade.php` files are scanned by the PHP rules.
+- README: a Livewire section with what counts as input and how to fix findings.
+
+### Changed
+- Input is followed through `$this->property` within a method in every class: `$this->q = $request->input('q')` followed by raw SQL with `$this->q` is critical instead of medium. Checks such as `in_array($this->sort, [...])` count too.
+
 ## [2.11.0] - 2026-12-28
 
 This release fixes cases where the scanner reported nothing for vulnerable code. Expect new findings in existing projects; review them, then fix or baseline them.

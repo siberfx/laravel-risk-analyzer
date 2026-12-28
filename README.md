@@ -23,6 +23,7 @@ Runtime rules check the **booted application** instead of reading `.env` files. 
 
 - 50 rules across code, frontend code, Docker/CI/scripts, configuration and routes, dependencies and filesystem
 - Taint tracking through variables, string building, helpers, closures and loops, with sanitizers (`(int)`, `escapeshellarg`, `basename`, `in_array` allow-lists, `validated()`...)
+- Livewire: public properties and action parameters are treated as input, `#[Locked]` is respected
 - Sanitizers count only for what they protect: `htmlspecialchars()` makes a value safe to print, not safe in SQL
 - Severity reflects reachability: user input reaching a sink ranks higher than a runtime value
 - Inline suppressions with reasons: `// risk-analyzer-ignore sql-injection -- table name comes from an enum`
@@ -241,6 +242,35 @@ Exit codes: `0` when nothing reaches the threshold, `1` when something does, `2`
 | `secrets-in-git` | `.env`, OAuth keys, `auth.json`, private keys **committed to git** (asks `git ls-files`). Symfony's committed `.env`/`.env.<env>` only when they hold a real secret |
 | `apt-configuration` | On a Debian or Ubuntu host (the machine running the scan), `/etc/apt`: plain `http://` sources together with a non-zero `Acquire::Retries` (the setup described for CVE-2026-109518, medium; Debian 12 and Ubuntu 22.04 retry by default), and sources marked `trusted=yes` or with checks turned off (high). Skipped on other systems |
 | `file-permissions` | `.env`, `auth.json` and the Passport key readable or writable by every user, `storage/` and `bootstrap/cache` set to 777 (not on Windows) |
+
+## Livewire
+
+A visitor can set any public property of a Livewire component and call any public action with any arguments, whatever the page shows. The PHP rules treat both as input:
+
+```php
+final class UsersTable extends Component
+{
+    public string $sort = 'name';
+
+    public function render()
+    {
+        return view('users', ['users' => User::orderBy($this->sort)->get()]);   // medium: any column
+    }
+
+    public function export(string $table)
+    {
+        DB::select("select * from {$table}");                                   // critical
+    }
+}
+```
+
+- **Input**: public properties (also of `Livewire\Form` objects) that can hold text, parameters of public actions and event listeners, and values passed to `updating`/`updated` hooks. In `mount()` only `#[Url]` properties count.
+- **Not input**: `#[Locked]` properties (unless they also have `#[Url]`, which fills them from the query string), `int`, `float` and `bool` properties, enums and models, protected properties, and parameters of `mount()` and other lifecycle methods.
+- **Checks count**: an `in_array($this->sort, [...])` allow-list, comparing with literals, or `$this->validate()` for column names.
+
+To fix a finding, add `#[Locked]` when only your own code changes the property, or check it against an allow-list.
+
+Recognised are classes extending `Livewire\Component`, `Livewire\Volt\Component`, `Livewire\Form` or `LivewireUI\Modal\ModalComponent`; classes that extend something, and traits, in a `Livewire` namespace such as `App\Livewire`; and class-based single-file and multi-file components in the scanned views.
 
 ## Frontend code
 
@@ -578,10 +608,11 @@ RiskAnalyzer::extend(NoRawHtmlMail::class);
 
 ## Limits
 
-Risk Analyzer is a static scanner with intra-procedural taint tracking. It follows input within a function, including through branches, loops and `try`/`catch`, but not across method calls or class properties. The frontend and infrastructure rules match patterns in JavaScript, TypeScript, templates, Dockerfiles, YAML and shell rather than parsing them. So treat a clean scan as "no known patterns found", not as proof of safety. It complements code review, dependency updates and a web application firewall; it doesn't replace them.
+Risk Analyzer is a static scanner with intra-procedural taint tracking. It follows input within a function, including through branches, loops, `try`/`catch` and `$this->properties`, but not from one method to another. Livewire properties are the exception: they count as input in every method of the component. The frontend and infrastructure rules match patterns in JavaScript, TypeScript, templates, Dockerfiles, YAML and shell rather than parsing them. So treat a clean scan as "no known patterns found", not as proof of safety. It complements code review, dependency updates and a web application firewall; it doesn't replace them.
 
 ### What the scanner does not read
 
+- **Some Livewire code**: Volt's functional API (`state([...])`), properties a component gets from a trait or parent class in another file, and which component a view belongs to (`{!! $search !!}` in a component's view is reported as raw output to review, not as input).
 - **Node server code** (Express, NestJS, Fastify, Koa): their routes, middleware and auth checks are not analysed. Only the frontend and infrastructure folders you configure are read, and the frontend rules are pattern matches, not a server model.
 - **Client-side routers and guards** (React Router, Vue Router, Angular routes and `canActivate`): route paths and guards are not analysed. A guard hides a page in the browser; it is not a control on the server.
 - **GraphQL schemas and resolvers** (`.graphql`, `schema.gql`, resolver classes) and **OpenAPI or Swagger specs**: not read, so their operations are not checked for auth.
