@@ -309,7 +309,6 @@ final class RiskAnalyzer
                 $finding->severity = Severity::fromLoose($overrides[$finding->rule]);
             }
 
-            $finding->baselined = $baseline->contains($finding);
             $unique[$finding->fingerprint().':'.$finding->line] ??= $finding;
         }
 
@@ -317,6 +316,14 @@ final class RiskAnalyzer
 
         usort($findings, fn (Finding $a, Finding $b) => [$b->severity->weight(), $a->file ?? '~', $a->line ?? 0, $a->rule]
             <=> [$a->severity->weight(), $b->file ?? '~', $b->line ?? 0, $b->rule]);
+
+        $seen = [];
+
+        foreach ($findings as $finding) {
+            $fingerprint = $finding->fingerprint();
+            $seen[$fingerprint] = ($seen[$fingerprint] ?? 0) + 1;
+            $finding->baselined = $baseline->accepts($finding, $seen[$fingerprint]);
+        }
 
         return $findings;
     }
@@ -349,7 +356,7 @@ final class RiskAnalyzer
     {
         return new Finding(
             rule: 'scanner-error',
-            severity: Severity::Info,
+            severity: Severity::High,
             message: "Rule {$rule} failed: ".$exception->getMessage(),
             snippet: $rule,
         );

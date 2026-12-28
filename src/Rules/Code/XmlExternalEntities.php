@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Finding;
 use Siberfx\RiskAnalyzer\Severity;
 
@@ -31,6 +32,11 @@ final class XmlExternalEntities extends AbstractCodeRule
     public function severity(): Severity
     {
         return Severity::High;
+    }
+
+    protected function sink(): Sink
+    {
+        return Sink::Code;
     }
 
     public function inspect(Node $node, FileScope $file): iterable
@@ -59,7 +65,7 @@ final class XmlExternalEntities extends AbstractCodeRule
             foreach (['LIBXML_NOENT', 'LIBXML_DTDLOAD', 'LIBXML_DTDATTR'] as $flag) {
                 if (Ast::usesConst($arg->value, $flag)) {
                     yield $this->finding($file, $node, "XML is parsed with {$flag}, which resolves external entities.",
-                        $file->taint->isTainted(Ast::arg($node, 0)) ? null : Severity::Medium);
+                        $file->taint->isTainted(Ast::arg($node, 0), $this->sink()) ? null : Severity::Medium);
 
                     return;
                 }

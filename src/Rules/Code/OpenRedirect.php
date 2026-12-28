@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class OpenRedirect extends AbstractCodeRule
@@ -30,6 +31,11 @@ final class OpenRedirect extends AbstractCodeRule
         return Severity::High;
     }
 
+    protected function sink(): Sink
+    {
+        return Sink::Url;
+    }
+
     public function inspect(Node $node, FileScope $file): iterable
     {
         $target = match (true) {
@@ -45,7 +51,7 @@ final class OpenRedirect extends AbstractCodeRule
             default => null,
         };
 
-        if ($target !== null && $file->taint->isTainted($target) && ! $this->isCurrentUrl($target, $file)) {
+        if ($target !== null && $file->taint->isTainted($target, $this->sink()) && ! $this->isCurrentUrl($target, $file)) {
             yield $this->report($file, $node, 'The redirect target comes from request input.', null,
                 'Redirect to named routes, or validate the URL host against an allow-list (or keep it relative with str_starts_with($url, \'/\') && ! str_starts_with($url, \'//\')).');
         }

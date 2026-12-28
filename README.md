@@ -21,8 +21,9 @@ It also runs **without Laravel**, on Symfony, Yii2 and plain PHP projects or a f
 
 Runtime rules check the **booted application** instead of reading `.env` files. They look at the merged config and the **real route table** with middleware groups expanded. Dependency advisories come from the **OSV.dev** database, read straight from your lock files (Composer, npm, Yarn, pnpm and Bun) and from what is actually installed in `vendor/` and `node_modules/`. Support dates for PHP, Laravel and Node.js come from **endoflife.date** and **php.net**.
 
-- 48 rules across code, frontend code, Docker/CI/scripts, configuration and routes, dependencies and filesystem
+- 50 rules across code, frontend code, Docker/CI/scripts, configuration and routes, dependencies and filesystem
 - Taint tracking through variables, string building, helpers, closures and loops, with sanitizers (`(int)`, `escapeshellarg`, `basename`, `in_array` allow-lists, `validated()`...)
+- Sanitizers count only for what they protect: `htmlspecialchars()` makes a value safe to print, not safe in SQL
 - Severity reflects reachability: user input reaching a sink ranks higher than a runtime value
 - Inline suppressions with reasons: `// risk-analyzer-ignore sql-injection -- table name comes from an enum`
 - Baselines to adopt it on an existing project and only gate **new** findings
@@ -141,7 +142,7 @@ php artisan risk-analyzer:config-sync                  # add new package options
 Sample output:
 
 ```
-  RISK ANALYZER  48 rules · production profile · 1.84s
+  RISK ANALYZER  50 rules · production profile · 1.84s
 
   CRITICAL sql-injection  app/Http/Controllers/ReportController.php:22
            Request input flows into raw SQL passed to DB::select().
@@ -291,13 +292,14 @@ RUN curl -k https://mirror.internal/tool.tar.gz | tar xz
 - **composer.json**: `require.php` and `config.platform.php` whose lowest allowed version is unsupported, e.g. `^8.1`.
 - **Node.js**: every pinned version is reported with where it came from, e.g. `Node 20 (Dockerfile:1) stopped receiving security fixes on 2026-04-30.` Aliases such as `lts/*` or `node:current` are skipped. If `node` is on the `PATH`, its version is checked too.
 
-- **Database and Redis servers** (production only): the default database connection (MySQL, MariaDB or PostgreSQL) and, when the cache, session or queue uses Redis, that Redis or Valkey server are asked for their version, e.g. `MySQL 8.0 (connection 'mysql', 8.0.39) stopped receiving security fixes on 2026-04-30.` Each check opens its own connection with a 5 second timeout and only reads the version; a server that cannot be reached is skipped.
+- **Database and Redis servers** (production only): the default database connection (MySQL, MariaDB or PostgreSQL) and, when the cache, session or queue uses Redis, that Redis or Valkey server are asked for their version, e.g. `MySQL 8.0 (connection 'mysql', 8.0.39) stopped receiving security fixes on 2026-04-30.` Each check opens its own connection, gives up after `service_timeout` seconds and only reads the version; a server that cannot be reached is skipped.
 
 ```php
 'runtime' => [
     'node' => true,            // check Node versions pinned in the project
     'node_binary' => 'node',   // false to skip asking the installed node
     'services' => true,        // false to skip asking the database and Redis servers
+    'service_timeout' => 5,    // seconds to wait for each of them
 ],
 ```
 
@@ -386,7 +388,9 @@ php artisan risk-analyzer:scan         # baselined findings are listed as such b
 php artisan risk-analyzer:scan --no-baseline
 ```
 
-Fingerprints ignore line numbers, so a baselined finding stays baselined when code moves around the file.
+Fingerprints ignore line numbers, so a baselined finding stays baselined when code moves around the file. The baseline also records how often a line occurs, so a new copy of an accepted line in the same file is reported. Baselines written before 2.11 don't have that count and accept every copy until you regenerate them.
+
+**Files that could not be checked**: a PHP file that does not parse (`parse-error`) or a rule that crashes (`scanner-error`) is reported as high, so a scan that skipped something does not pass by default. If a file is not meant to parse (a stub, for example), exclude its path, baseline it, or lower the severity with `'severity' => ['parse-error' => 'info']`.
 
 **Config**: disable rules, change severities or allow known sample values:
 
@@ -564,6 +568,8 @@ final class NoRawHtmlMail extends AbstractCodeRule
 }
 ```
 
+Pass a `Siberfx\RiskAnalyzer\Code\Sink` (`Sql`, `Shell`, `Path`, `Html`, `Url`, `Code`) to only accept sanitizers that protect that sink: `$file->taint->isTainted($value, Sink::Html)`. Without one, any sanitizer makes the value clean. Rules that use `sinkSeverity()` can override `sink()` instead.
+
 Project rules (config, files, external services) implement `Siberfx\RiskAnalyzer\Contracts\ProjectRule` and receive a `ScanContext`. Register either kind in `config/risk-analyzer.php` (`rules.extra`) or from a service provider:
 
 ```php
@@ -572,7 +578,7 @@ RiskAnalyzer::extend(NoRawHtmlMail::class);
 
 ## Limits
 
-Risk Analyzer is a static scanner with intra-procedural taint tracking. It follows input within a function, not across method calls or class properties. The frontend and infrastructure rules match patterns in JavaScript, TypeScript, templates, Dockerfiles, YAML and shell rather than parsing them. So treat a clean scan as "no known patterns found", not as proof of safety. It complements code review, dependency updates and a web application firewall; it doesn't replace them.
+Risk Analyzer is a static scanner with intra-procedural taint tracking. It follows input within a function, including through branches, loops and `try`/`catch`, but not across method calls or class properties. The frontend and infrastructure rules match patterns in JavaScript, TypeScript, templates, Dockerfiles, YAML and shell rather than parsing them. So treat a clean scan as "no known patterns found", not as proof of safety. It complements code review, dependency updates and a web application firewall; it doesn't replace them.
 
 ### What the scanner does not read
 

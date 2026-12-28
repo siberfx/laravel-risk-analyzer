@@ -10,6 +10,7 @@ use PhpParser\ParserFactory;
 use Siberfx\RiskAnalyzer\Category;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Code\Taint;
 use Siberfx\RiskAnalyzer\Contracts\ProjectRule;
 use Siberfx\RiskAnalyzer\Finding;
@@ -87,7 +88,7 @@ final class UnescapedBladeOutput implements ProjectRule
             return null;
         }
 
-        $tainted = $parsed !== null && $file->taint->isTainted($parsed);
+        $tainted = $parsed !== null && $file->taint->isTainted($parsed, Sink::Html);
 
         return new Finding(
             rule: $this->id(),

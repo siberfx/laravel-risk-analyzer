@@ -7,6 +7,7 @@ use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
 use PhpParser\PrettyPrinter\Standard;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class UnescapedEcho extends AbstractCodeRule
@@ -33,6 +34,11 @@ final class UnescapedEcho extends AbstractCodeRule
         return Severity::High;
     }
 
+    protected function sink(): Sink
+    {
+        return Sink::Html;
+    }
+
     public function inspect(Node $node, FileScope $file): iterable
     {
         $values = match (true) {
@@ -43,7 +49,7 @@ final class UnescapedEcho extends AbstractCodeRule
 
         foreach ($values as $value) {
             // $_SERVER['argv'] is input for CLI scripts, not for a browser.
-            if ($file->taint->isTainted($value) && ! str_contains($this->print($value), 'argv')) {
+            if ($file->taint->isTainted($value, $this->sink()) && ! str_contains($this->print($value), 'argv')) {
                 yield $this->report($file, $node, 'Request input is printed without escaping.', null,
                     'Escape it for HTML: htmlspecialchars($value, ENT_QUOTES), Html::encode() in Yii2, or a template engine that escapes by default.');
 

@@ -43,6 +43,32 @@ final class Secrets
     }
 
     /**
+     * The provider of a token that is $value or sits inside it, such as
+     * "Bearer ghp_..." or a URL with credentials.
+     *
+     * @param  list<string>  $allow  literal values that are fine to commit
+     */
+    public static function findToken(string $value, array $allow = []): ?string
+    {
+        if (in_array($value, $allow, true)) {
+            return null;
+        }
+
+        if (($label = self::tokenFormat($value)) !== null) {
+            return $label;
+        }
+
+        foreach (preg_split('#[\s"\'`=,;&?/@:]+#', $value, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $part) {
+            // Real tokens contain digits; long dashed words (sk-loading-...) do not.
+            if (preg_match('/\d/', $part) && ! in_array($part, $allow, true) && ($label = self::tokenFormat($part)) !== null) {
+                return $label;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param  list<string>  $allow  literal values that are fine to commit
      */
     public static function looksReal(string $value, array $allow = []): bool

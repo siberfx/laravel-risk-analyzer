@@ -2,6 +2,7 @@
 
 namespace Siberfx\RiskAnalyzer\Reporters;
 
+use Composer\InstalledVersions;
 use Siberfx\RiskAnalyzer\Contracts\Rule;
 use Siberfx\RiskAnalyzer\Finding;
 use Siberfx\RiskAnalyzer\Report;
@@ -11,6 +12,26 @@ use Siberfx\RiskAnalyzer\Report;
  */
 final class SarifReporter implements Reporter
 {
+    private const string PACKAGE = 'siberfx/laravel-risk-analyzer';
+
+    /**
+     * SARIF version fields for an installed version; branches such as dev-main have no semantic version.
+     *
+     * @return array{version?: string, semanticVersion?: string}
+     */
+    public static function versionInfo(?string $installed): array
+    {
+        if ($installed === null) {
+            return [];
+        }
+
+        $version = (string) preg_replace('/^v(?=\d)/', '', $installed);
+
+        return preg_match('/^\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?$/', $version) === 1
+            ? ['version' => $version, 'semanticVersion' => $version]
+            : ['version' => $installed];
+    }
+
     public function render(Report $report): string
     {
         $rules = array_values($report->rules);
@@ -40,7 +61,7 @@ final class SarifReporter implements Reporter
                     'driver' => [
                         'name' => 'Risk Analyzer',
                         'informationUri' => 'https://github.com/siberfx/laravel-risk-analyzer',
-                        'semanticVersion' => '1.0.0',
+                        ...self::versionInfo(InstalledVersions::isInstalled(self::PACKAGE) ? InstalledVersions::getPrettyVersion(self::PACKAGE) : null),
                         'rules' => array_map(fn (Rule $rule) => [
                             'id' => $rule->id(),
                             'name' => str_replace(' ', '', ucwords(str_replace('-', ' ', $rule->id()))),

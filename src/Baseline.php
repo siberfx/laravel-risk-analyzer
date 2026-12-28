@@ -12,7 +12,7 @@ use RuntimeException;
 final class Baseline
 {
     /**
-     * @param  array<string, array{rule: string, file: ?string, message: string}>  $entries  keyed by fingerprint
+     * @param  array<string, array{rule: string, file: ?string, message: string, count: ?int}>  $entries  keyed by fingerprint; count is null in files written before 2.11
      */
     public function __construct(private array $entries = []) {}
 
@@ -36,6 +36,7 @@ final class Baseline
                     'rule' => (string) ($entry['rule'] ?? ''),
                     'file' => $entry['file'] ?? null,
                     'message' => (string) ($entry['message'] ?? ''),
+                    'count' => is_int($entry['count'] ?? null) ? $entry['count'] : null,
                 ];
             }
         }
@@ -51,10 +52,12 @@ final class Baseline
         $entries = [];
 
         foreach ($findings as $finding) {
-            $entries[$finding->fingerprint()] = [
+            $fingerprint = $finding->fingerprint();
+            $entries[$fingerprint] = [
                 'rule' => $finding->rule,
                 'file' => $finding->file,
                 'message' => $finding->message,
+                'count' => ($entries[$fingerprint]['count'] ?? 0) + 1,
             ];
         }
 
@@ -66,9 +69,20 @@ final class Baseline
         return isset($this->entries[$finding->fingerprint()]);
     }
 
+    /**
+     * Whether the $occurrence-th finding with this fingerprint was accepted, so
+     * a new copy of a baselined line is new. Older files accept every copy.
+     */
+    public function accepts(Finding $finding, int $occurrence): bool
+    {
+        $entry = $this->entries[$finding->fingerprint()] ?? null;
+
+        return $entry !== null && ($entry['count'] === null || $occurrence <= $entry['count']);
+    }
+
     public function count(): int
     {
-        return count($this->entries);
+        return array_sum(array_map(fn (array $entry) => $entry['count'] ?? 1, $this->entries));
     }
 
     public function save(string $path): void
@@ -78,7 +92,7 @@ final class Baseline
         $findings = [];
 
         foreach ($this->entries as $fingerprint => $entry) {
-            $findings[] = ['fingerprint' => $fingerprint, ...$entry];
+            $findings[] = ['fingerprint' => $fingerprint, ...array_filter($entry, fn (mixed $value, string $key) => $key !== 'count' || $value !== null, ARRAY_FILTER_USE_BOTH)];
         }
 
         usort($findings, fn (array $a, array $b) => [$a['rule'], $a['file'] ?? ''] <=> [$b['rule'], $b['file'] ?? '']);

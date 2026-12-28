@@ -5,6 +5,7 @@ namespace Siberfx\RiskAnalyzer\Rules\Code;
 use PhpParser\Node;
 use Siberfx\RiskAnalyzer\Category;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Contracts\CodeRule;
 use Siberfx\RiskAnalyzer\Finding;
 use Siberfx\RiskAnalyzer\Severity;
@@ -14,6 +15,15 @@ abstract class AbstractCodeRule implements CodeRule
     public function category(): Category
     {
         return Category::Code;
+    }
+
+    /**
+     * What this rule guards, so only sanitizers that protect it count. Null
+     * accepts any sanitizer.
+     */
+    protected function sink(): ?Sink
+    {
+        return null;
     }
 
     /**
@@ -27,11 +37,11 @@ abstract class AbstractCodeRule implements CodeRule
             return null;
         }
 
-        if ($file->taint->isTainted($argument)) {
+        if ($file->taint->isTainted($argument, $this->sink())) {
             return $this->severity();
         }
 
-        return $file->taint->isDynamic($argument) ? $dynamic : null;
+        return $file->taint->isDynamic($argument, $this->sink()) ? $dynamic : null;
     }
 
     /**

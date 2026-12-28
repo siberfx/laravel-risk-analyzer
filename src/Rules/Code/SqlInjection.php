@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class SqlInjection extends AbstractCodeRule
@@ -66,6 +67,11 @@ final class SqlInjection extends AbstractCodeRule
     public function severity(): Severity
     {
         return Severity::Critical;
+    }
+
+    protected function sink(): Sink
+    {
+        return Sink::Sql;
     }
 
     public function inspect(Node $node, FileScope $file): iterable
@@ -149,7 +155,7 @@ final class SqlInjection extends AbstractCodeRule
         if (in_array($method, self::COLUMN_METHODS, true) && ($isDbChain || ! in_array($method, ['from', 'table'], true))) {
             $column = Ast::arg($node, 0, 'column') ?? Ast::arg($node, 0, 'table');
 
-            if ($column !== null && $file->taint->isTainted($column) && ! $file->taint->isValidated($column)) {
+            if ($column !== null && $file->taint->isTainted($column, $this->sink()) && ! $file->taint->isValidated($column)) {
                 yield $this->report($file, $node, "Request input is used as an identifier in {$this->label($node)}().",
                     Severity::Medium,
                     'Map the requested sort/group field through an allow-list: in_array($field, [\'name\', \'created_at\'], true).',

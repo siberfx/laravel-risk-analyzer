@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class InsecureDeserialization extends AbstractCodeRule
@@ -28,6 +29,11 @@ final class InsecureDeserialization extends AbstractCodeRule
     public function severity(): Severity
     {
         return Severity::Critical;
+    }
+
+    protected function sink(): Sink
+    {
+        return Sink::Code;
     }
 
     public function inspect(Node $node, FileScope $file): iterable

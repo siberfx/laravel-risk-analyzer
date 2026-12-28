@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Name;
 use PhpParser\Node\Scalar;
+use PhpParser\Node\Stmt;
 use PhpParser\PrettyPrinter\Standard;
 
 /**
@@ -15,6 +16,10 @@ use PhpParser\PrettyPrinter\Standard;
  * file names...) through local variables inside a function body, so rules
  * can tell "user input reaches this sink" apart from "this sink receives a
  * value built at runtime" and from "this sink receives a literal".
+ *
+ * Branches, loops, switches and try/catch are followed separately and merged
+ * where they meet, so a default set in one branch does not hide the input
+ * another branch leaves behind.
  */
 final class Taint
 {
@@ -34,16 +39,49 @@ final class Taint
         'getclientoriginalname', 'getclientoriginalextension', 'getclientmimetype', 'getclientoriginalpath',
     ];
 
-    /** Functions whose return value is safe whatever goes in. */
+    /** Functions whose return value is safe in every sink. */
     private const array SANITIZERS = [
         'intval', 'floatval', 'boolval', 'abs', 'count', 'strlen', 'mb_strlen', 'is_numeric', 'is_int', 'is_string',
         'is_array', 'is_null', 'isset', 'empty', 'in_array', 'array_key_exists', 'ctype_digit', 'ctype_alnum',
-        'ctype_alpha', 'escapeshellarg', 'escapeshellcmd', 'basename', 'e', 'htmlspecialchars', 'htmlentities',
-        'strip_tags', 'md5', 'sha1', 'hash', 'hash_hmac', 'crc32', 'password_hash', 'password_verify', 'uniqid',
-        'filter_var', 'urlencode', 'rawurlencode', 'bin2hex', 'base64_encode', 'json_encode', 'preg_match',
+        'ctype_alpha', 'md5', 'sha1', 'hash', 'hash_hmac', 'crc32', 'password_hash', 'password_verify', 'uniqid',
+        'urlencode', 'rawurlencode', 'bin2hex', 'base64_encode', 'preg_match',
         'str_contains', 'str_starts_with', 'str_ends_with', 'max', 'min', 'round', 'floor', 'ceil', 'now', 'today',
         'csrf_token', 'route', 'url', 'asset', 'config', 'env', 'app', 'auth', 'trans', '__',
     ];
+
+    /** Functions that only protect some sinks => the sinks they protect. */
+    private const array PARTIAL_SANITIZERS = [
+        'e' => [Sink::Html],
+        'htmlspecialchars' => [Sink::Html],
+        'htmlentities' => [Sink::Html],
+        'strip_tags' => [Sink::Html],
+        'escapeshellarg' => [Sink::Shell],
+        'escapeshellcmd' => [Sink::Shell],
+        'basename' => [Sink::Path, Sink::Url],
+        'json_encode' => [Sink::Html, Sink::Path, Sink::Url, Sink::Code],
+    ];
+
+    /** filter_var() filters that let dangerous characters through => the sinks they do protect. Others are safe. */
+    private const array PARTIAL_FILTERS = [
+        'FILTER_DEFAULT' => [],
+        'FILTER_UNSAFE_RAW' => [],
+        'FILTER_VALIDATE_URL' => [Sink::Path],
+        'FILTER_SANITIZE_URL' => [],
+        'FILTER_VALIDATE_EMAIL' => [Sink::Path, Sink::Html, Sink::Url, Sink::Code],
+        'FILTER_SANITIZE_EMAIL' => [Sink::Path, Sink::Html, Sink::Url, Sink::Code],
+        'FILTER_SANITIZE_STRING' => [Sink::Html],
+        'FILTER_SANITIZE_SPECIAL_CHARS' => [Sink::Html],
+        'FILTER_SANITIZE_FULL_SPECIAL_CHARS' => [Sink::Html],
+        'FILTER_SANITIZE_ADD_SLASHES' => [],
+    ];
+
+    /** Checks that only pass for harmless values. */
+    private const array SAFE_CHECKS = [
+        'is_numeric', 'is_int', 'is_integer', 'is_float', 'is_bool', 'is_null', 'ctype_digit', 'ctype_alnum', 'ctype_alpha', 'ctype_xdigit',
+    ];
+
+    /** Request methods that return every submitted field. */
+    private const array UNFILTERED = ['all', 'input', 'post', 'json', 'except', 'collect', 'getpayload'];
 
     /** Fluent methods that end a tainted chain with a safe value. */
     private const array SANITIZING_METHODS = [
@@ -52,10 +90,15 @@ final class Taint
         'startswith', 'endswith', 'hash', 'ip', 'user', 'method', 'wantsjson', 'ajax', 'expectsjson', 'issecure',
     ];
 
-    /**
-     * @var list<array{tainted: array<string, true>, requests: array<string, true>, literal: array<string, true>, validated: array<string, true>}>
-     */
+    /** @var list<FlowState> one per nested function */
     private array $scopes = [];
+
+    /**
+     * The branching statements being walked, innermost last.
+     *
+     * @var list<Branching>
+     */
+    private array $frames = [];
 
     private ?Standard $printer = null;
 
@@ -66,17 +109,20 @@ final class Taint
 
     public function reset(): void
     {
-        $this->scopes = [$this->emptyScope(['request' => true])];
+        $state = new FlowState;
+        $state->requests['request'] = true;
+
+        $this->scopes = [$state];
+        $this->frames = [];
     }
 
     public function enterFunction(Node\FunctionLike $function): void
     {
-        $parent = end($this->scopes) ?: $this->emptyScope();
-
         // Closures and arrow functions see the variables of the enclosing scope.
         $scope = $function instanceof Expr\Closure || $function instanceof Expr\ArrowFunction
-            ? $parent
-            : $this->emptyScope();
+            ? clone $this->state()
+            : new FlowState;
+        $scope->dead = false;
 
         foreach ($function->getParams() as $param) {
             if (! $param->var instanceof Expr\Variable || ! is_string($param->var->name)) {
@@ -86,7 +132,7 @@ final class Taint
             $name = $param->var->name;
 
             if ($name === 'request' || $this->isRequestType($param->type)) {
-                $scope['requests'][$name] = true;
+                $scope->requests[$name] = true;
             }
         }
 
@@ -102,29 +148,36 @@ final class Taint
 
     /**
      * Called before the children of $node are visited: taints foreach keys
-     * and values of a tainted iterable, and treats $x as allow-listed inside
-     * "if (in_array($x, [...])) { ... }".
+     * and values of a tainted iterable, and starts each branch of an if,
+     * switch, loop or try from the state it really begins with.
      */
     public function enter(Node $node): void
     {
-        if ($node instanceof Node\Stmt\Foreach_ && $this->isTainted($node->expr)) {
+        if ($node instanceof Stmt\Foreach_ && ($sinks = $this->taint($node->expr)) !== 0) {
             foreach ([$node->keyVar, $node->valueVar] as $target) {
                 if ($target !== null) {
-                    $this->markTargets($target, tainted: true);
+                    $this->markTargets($target, $sinks);
                 }
             }
         }
 
-        if ($node instanceof Node\Stmt\If_ && ($name = $this->guardedVariable($node->cond)) !== null) {
-            $this->scopes[$this->current()]['validated'][$name] = true;
-        }
+        match (true) {
+            $node instanceof Stmt\If_, $node instanceof Stmt\Switch_ => $this->openFrame($node, $node->cond),
+            $node instanceof Stmt\TryCatch, $this->isLoop($node) => $this->openFrame($node),
+            $node instanceof Stmt\ElseIf_ => $this->nextBranch($node->cond),
+            $node instanceof Stmt\Else_ => $this->nextBranch(),
+            $node instanceof Stmt\Case_ => $this->enterCase($node),
+            $node instanceof Stmt\Catch_ => $this->enterCatch(),
+            $node instanceof Stmt\Finally_ => $this->enterFinally(),
+            default => null,
+        };
     }
 
     /**
      * Called once the children of $node have been visited: records what an
      * assignment does (sinks inside the right-hand side still saw the old
-     * state), and treats $x as allow-listed after
-     * "if (! in_array($x, [...])) { abort/return/reassign }".
+     * state), applies what a condition proves about its variables, and
+     * merges the branches of a finished statement.
      */
     public function leave(Node $node): void
     {
@@ -134,43 +187,306 @@ final class Taint
             $this->assign($node->var, $node->expr, append: true);
         }
 
-        if (! $node instanceof Node\Stmt\If_) {
-            return;
+        $frame = $this->frames[count($this->frames) - 1] ?? null;
+
+        if ($frame !== null && $frame->condition === $node) {
+            $this->leaveCondition($frame, $node);
         }
 
-        if ($this->guardedVariable($node->cond) !== null) {
-            unset($this->scopes[$this->current()]['validated'][$this->guardedVariable($node->cond)]);
-        } elseif ($node->cond instanceof Expr\BooleanNot && ($name = $this->guardedVariable($node->cond->expr)) !== null) {
-            $this->scopes[$this->current()]['validated'][$name] = true;
+        match (true) {
+            $node instanceof Stmt\Break_, $node instanceof Stmt\Continue_ => $this->jump($node->num),
+            $this->endsPath($node) => $this->state()->dead = true,
+            $node instanceof Stmt\If_ => $this->closeFrame(skippable: $node->else === null),
+            $node instanceof Stmt\Switch_ => $this->closeFrame(skippable: ! array_any($node->cases, fn (Stmt\Case_ $case) => $case->cond === null)),
+            $node instanceof Stmt\TryCatch => $node->finally === null ? $this->closeFrame(skippable: false) : array_pop($this->frames),
+            $this->isLoop($node) => $this->closeFrame(skippable: ! $node instanceof Stmt\Do_),
+            default => null,
+        };
+    }
+
+    private function openFrame(Node $node, ?Expr $condition = null): void
+    {
+        $this->frames[] = new Branching($node, $this->current(), clone $this->state(), $condition);
+    }
+
+    private function closeFrame(bool $skippable): void
+    {
+        $frame = array_pop($this->frames);
+
+        if ($frame !== null) {
+            $this->setState(FlowState::join([$this->state(), ...$frame->exits, ...($skippable ? [$frame->base] : [])]));
         }
     }
 
     /**
-     * Whether the value can carry user-controlled data.
+     * The branch body runs when the condition holds; later branches, and the
+     * code after an if without else, when it does not.
      */
-    public function isTainted(?Node $node): bool
+    private function leaveCondition(Branching $frame, Expr $condition): void
+    {
+        $isSwitch = $frame->node instanceof Stmt\Switch_;
+        $frame->condition = null;
+
+        if ($isSwitch) {
+            $frame->base = clone $this->state();
+
+            return;
+        }
+
+        $frame->base = $this->assuming($condition, false, $this->state());
+        $this->setState($this->assuming($condition, true, $this->state()));
+    }
+
+    /**
+     * elseif / else: the previous branch is done, start again from the base.
+     */
+    private function nextBranch(?Expr $condition = null): void
+    {
+        $frame = $this->frames[count($this->frames) - 1] ?? null;
+
+        if ($frame !== null) {
+            $frame->exits[] = $this->state();
+            $frame->condition = $condition;
+            $this->setState(clone $frame->base);
+        }
+    }
+
+    private function enterCase(Stmt\Case_ $case): void
+    {
+        $frame = $this->frames[count($this->frames) - 1] ?? null;
+
+        if ($frame === null || ! ($switch = $frame->node) instanceof Stmt\Switch_) {
+            return;
+        }
+
+        $start = match (true) {
+            $case->cond === null => clone $frame->base,
+            Ast::isConst($switch->cond, 'TRUE') => $this->assuming($case->cond, true, $frame->base),
+            default => $this->assuming(new Expr\BinaryOp\Equal($switch->cond, $case->cond), true, $frame->base),
+        };
+
+        // Without a break the previous case falls through into this one.
+        $this->setState($frame->started ? FlowState::join([$start, $this->state()]) : $start);
+        $frame->started = true;
+    }
+
+    /**
+     * The try block may have stopped anywhere, so a catch sees both what was
+     * there before it and what it did.
+     */
+    private function enterCatch(): void
+    {
+        $frame = $this->frames[count($this->frames) - 1] ?? null;
+
+        if ($frame === null) {
+            return;
+        }
+
+        $frame->exits[] = $this->state();
+
+        if ($frame->thrown === null) {
+            $tried = clone $this->state();
+            $tried->dead = false;
+            $frame->thrown = FlowState::join([$frame->base, $tried]);
+        }
+
+        $this->setState(clone $frame->thrown);
+    }
+
+    private function enterFinally(): void
+    {
+        $frame = $this->frames[count($this->frames) - 1] ?? null;
+
+        if ($frame !== null) {
+            $this->setState(FlowState::join([$this->state(), ...$frame->exits]));
+        }
+    }
+
+    /**
+     * break and continue leave the loop or switch with the current state.
+     */
+    private function jump(?Expr $levels): void
+    {
+        $remaining = $levels instanceof Scalar\Int_ ? $levels->value : 1;
+
+        foreach (array_reverse($this->frames) as $frame) {
+            if ($frame->depth === $this->current() && ($frame->node instanceof Stmt\Switch_ || $this->isLoop($frame->node)) && --$remaining === 0) {
+                $frame->exits[] = clone $this->state();
+
+                break;
+            }
+        }
+
+        $this->state()->dead = true;
+    }
+
+    private function isLoop(Node $node): bool
+    {
+        return $node instanceof Stmt\Foreach_ || $node instanceof Stmt\For_ || $node instanceof Stmt\While_ || $node instanceof Stmt\Do_;
+    }
+
+    /**
+     * return, and throw / exit / abort() / dd() as a statement of their own.
+     */
+    private function endsPath(Node $node): bool
+    {
+        return $node instanceof Stmt\Return_ || ($node instanceof Stmt\Expression
+            && ($node->expr instanceof Expr\Throw_ || $node->expr instanceof Expr\Exit_ || in_array(Ast::functionName($node->expr), ['abort', 'dd'], true)));
+    }
+
+    /**
+     * The state in which $condition turned out to be $truth.
+     */
+    private function assuming(Expr $condition, bool $truth, FlowState $state): FlowState
+    {
+        if ($condition instanceof Expr\BooleanNot) {
+            return $this->assuming($condition->expr, ! $truth, $state);
+        }
+
+        $and = $condition instanceof Expr\BinaryOp\BooleanAnd || $condition instanceof Expr\BinaryOp\LogicalAnd;
+
+        if ($and || $condition instanceof Expr\BinaryOp\BooleanOr || $condition instanceof Expr\BinaryOp\LogicalOr) {
+            // "a && b" is true, or "a || b" false, only when both sides are.
+            $both = $this->assuming($condition->right, $truth, $this->assuming($condition->left, $and, $state));
+
+            return $and === $truth ? $both : FlowState::join([$this->assuming($condition->left, $truth, $state), $both]);
+        }
+
+        $state = clone $state;
+        $safe = $this->provenSafe($condition, $truth);
+
+        if ($safe !== null) {
+            $state->clean($safe);
+        }
+
+        return $state;
+    }
+
+    /**
+     * The variable that can only hold a harmless value when $condition is $truth.
+     */
+    private function provenSafe(Expr $condition, bool $truth): ?string
+    {
+        $equals = $condition instanceof Expr\BinaryOp\Identical || $condition instanceof Expr\BinaryOp\Equal;
+
+        if ($equals || $condition instanceof Expr\BinaryOp\NotIdentical || $condition instanceof Expr\BinaryOp\NotEqual) {
+            if ($equals !== $truth) {
+                return null;
+            }
+
+            foreach ([[$condition->left, $condition->right], [$condition->right, $condition->left]] as [$tested, $value]) {
+                // Any non-empty string == true.
+                if (($name = $this->testedVariable($tested)) !== null && $this->dynamic($value) === 0 && $this->taint($value) === 0 && ! Ast::isConst($value, 'TRUE')) {
+                    return $name;
+                }
+            }
+
+            return null;
+        }
+
+        // if (! $x), if (empty($x)), else of if (isset($x)): nothing in it.
+        if (! $truth) {
+            return $condition instanceof Expr\Isset_ && count($condition->vars) === 1
+                ? $this->testedVariable($condition->vars[0])
+                : $this->testedVariable($condition);
+        }
+
+        $function = Ast::functionName($condition);
+
+        return match (true) {
+            $condition instanceof Expr\Empty_ => $this->testedVariable($condition->expr),
+            in_array($function, self::SAFE_CHECKS, true) => $this->testedVariable(Ast::arg($condition, 0)),
+            $function === 'preg_match' => $this->isAnchoredPattern(Ast::arg($condition, 0)) ? $this->testedVariable(Ast::arg($condition, 1)) : null,
+            default => $this->testedVariable($this->allowListedExpression($condition)),
+        };
+    }
+
+    /**
+     * $x, also as (string) $x, strtolower($x) or ($x = ...).
+     */
+    private function testedVariable(?Expr $node): ?string
     {
         return match (true) {
-            $node === null => false,
-            $node instanceof Expr\Variable => is_string($node->name)
-                && (in_array($node->name, self::SUPERGLOBALS, true) || $this->scopeHas('tainted', $node->name)),
-            $node instanceof Expr\ArrayDimFetch => $this->taintedDimFetch($node),
-            $node instanceof Expr\PropertyFetch, $node instanceof Expr\NullsafePropertyFetch => $this->isRequest($node->var) || $this->isTainted($node->var),
-            $node instanceof Expr\FuncCall => $this->taintedFuncCall($node),
-            $node instanceof Expr\MethodCall, $node instanceof Expr\NullsafeMethodCall => $this->taintedMethodCall($node),
-            $node instanceof Expr\StaticCall => $this->taintedStaticCall($node),
-            $node instanceof Expr\Cast\Int_, $node instanceof Expr\Cast\Double, $node instanceof Expr\Cast\Bool_ => false,
-            $node instanceof Expr\Cast => $this->isTainted($node->expr),
-            $node instanceof Expr\BinaryOp\Concat, $node instanceof Expr\BinaryOp\Coalesce => $this->isTainted($node->left) || $this->isTainted($node->right),
-            $node instanceof Expr\BinaryOp => false,
-            $node instanceof Expr\Ternary => ($this->isAllowListed($node) ? false : $this->isTainted($node->if ?? $node->cond)) || $this->isTainted($node->else),
-            $node instanceof Expr\Match_ => $this->anyTainted(array_map(fn (Node\MatchArm $arm) => $arm->body, $node->arms)),
-            $node instanceof Scalar\InterpolatedString => $this->anyTainted($node->parts),
-            $node instanceof Expr\Array_ => $this->anyTainted(array_map(fn (?Node\ArrayItem $item) => $item?->value, $node->items)),
-            $node instanceof Expr\Assign => $this->isTainted($node->expr),
-            $node instanceof Expr\ErrorSuppress => $this->isTainted($node->expr),
-            default => false,
+            $node === null => null,
+            $node instanceof Expr\Variable => is_string($node->name) ? $node->name : null,
+            $node instanceof Expr\Cast\String_ => $this->testedVariable($node->expr),
+            $node instanceof Expr\Assign => $this->testedVariable($node->var),
+            in_array(Ast::functionName($node), ['strtolower', 'strtoupper', 'mb_strtolower', 'mb_strtoupper', 'trim'], true) => $this->testedVariable(Ast::arg($node, 0)),
+            default => null,
         };
+    }
+
+    /**
+     * /^...$/ describes the whole value; without anchors anything can surround the match.
+     */
+    private function isAnchoredPattern(?Expr $pattern): bool
+    {
+        // Alternatives, "anything" (.*) and negated classes ([^/], \S) still let dangerous characters in.
+        return $pattern instanceof Scalar\String_
+            && preg_match('/\||\.[*+{]|\[\^|\\\\[SWDN]/', $pattern->value) === 0
+            && preg_match('/^\W(\^|\\\\A)(.*)(\$|\\\\z)\W[a-ln-zA-Z]*$/s', $pattern->value) === 1;
+    }
+
+    /**
+     * Whether the value can carry user-controlled data that is dangerous for
+     * $sink. Without a sink, input that went through any sanitizer is clean.
+     */
+    public function isTainted(?Node $node, ?Sink $sink = null): bool
+    {
+        $sinks = $this->taint($node);
+
+        return $sink === null ? $sinks === Sink::ALL : ($sinks & $sink->value) !== 0;
+    }
+
+    /**
+     * The sinks for which the value carries dangerous input (0: none).
+     */
+    private function taint(?Node $node): int
+    {
+        return match (true) {
+            $node === null => 0,
+            $node instanceof Expr\Variable => match (true) {
+                ! is_string($node->name) => 0,
+                in_array($node->name, self::SUPERGLOBALS, true) => Sink::ALL,
+                default => $this->state()->tainted[$node->name] ?? 0,
+            },
+            $node instanceof Expr\ArrayDimFetch => $this->dimFetchTaint($node),
+            $node instanceof Expr\PropertyFetch, $node instanceof Expr\NullsafePropertyFetch => $this->isRequest($node->var) ? Sink::ALL : $this->taint($node->var),
+            $node instanceof Expr\FuncCall => $this->funcCallTaint($node),
+            $node instanceof Expr\MethodCall, $node instanceof Expr\NullsafeMethodCall => $this->methodCallTaint($node),
+            $node instanceof Expr\StaticCall => $this->staticCallTaint($node),
+            $node instanceof Expr\Cast\Int_, $node instanceof Expr\Cast\Double, $node instanceof Expr\Cast\Bool_ => 0,
+            $node instanceof Expr\Cast => $this->taint($node->expr),
+            $node instanceof Expr\BinaryOp\Concat, $node instanceof Expr\BinaryOp\Coalesce => $this->taint($node->left) | $this->taint($node->right),
+            $node instanceof Expr\BinaryOp => 0,
+            $node instanceof Expr\Ternary => ($this->isAllowListed($node) ? 0 : $this->taint($node->if ?? $node->cond)) | $this->taint($node->else),
+            $node instanceof Expr\Match_ => $this->anyTaint(array_map(fn (Node\MatchArm $arm) => $arm->body, $node->arms)),
+            $node instanceof Scalar\InterpolatedString => $this->anyTaint($node->parts),
+            $node instanceof Expr\Array_ => $this->anyTaint(array_map(fn (?Node\ArrayItem $item) => $item?->value, $node->items)),
+            $node instanceof Expr\Assign => $this->taint($node->expr),
+            $node instanceof Expr\ErrorSuppress => $this->taint($node->expr),
+            default => 0,
+        };
+    }
+
+    /**
+     * Whether the value is every submitted field: $request->all(),
+     * ->except('x'), ->input() without a key, or a variable holding that.
+     */
+    public function isUnfilteredInput(?Node $node): bool
+    {
+        if (($node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall) && $this->isRequest($node->var)) {
+            $method = Ast::methodName($node);
+
+            return in_array($method, self::UNFILTERED, true) && (! in_array($method, ['input', 'post', 'json'], true) || $node->args === []);
+        }
+
+        if ($node instanceof Expr\StaticCall && Ast::className($node) === 'Request') {
+            return in_array(Ast::methodName($node), ['all', 'except'], true);
+        }
+
+        return $node instanceof Expr\Variable && is_string($node->name)
+            && (in_array($node->name, ['_POST', '_REQUEST', '_GET'], true) || isset($this->state()->unfiltered[$node->name]));
     }
 
     /**
@@ -181,7 +497,7 @@ final class Taint
     public function isValidated(?Node $node): bool
     {
         return match (true) {
-            $node instanceof Expr\Variable => is_string($node->name) && $this->scopeHas('validated', $node->name),
+            $node instanceof Expr\Variable => is_string($node->name) && isset($this->state()->validated[$node->name]),
             $node instanceof Expr\ArrayDimFetch => $this->isValidated($node->var),
             $node instanceof Expr\BinaryOp\Coalesce => $this->isValidated($node->left) && ! $this->isTainted($node->right),
             $node instanceof Expr\Cast => $this->isValidated($node->expr),
@@ -193,24 +509,62 @@ final class Taint
     /**
      * Whether the value is only known at runtime, i.e. not a literal, a
      * constant or a variable that only ever held literals. Casting to a
-     * number makes a value static enough for injection purposes.
+     * number makes a value static enough for injection purposes, and so does
+     * a sanitizer for $sink (any sanitizer, without a sink).
      */
-    public function isDynamic(?Node $node): bool
+    public function isDynamic(?Node $node, ?Sink $sink = null): bool
+    {
+        $sinks = $this->dynamic($node);
+
+        return $sink === null ? $sinks === Sink::ALL : ($sinks & $sink->value) !== 0;
+    }
+
+    /**
+     * The sinks for which the value is an unknown runtime value (0: none).
+     */
+    private function dynamic(?Node $node): int
     {
         return match (true) {
-            $node === null => false,
+            $node === null => 0,
             $node instanceof Scalar\String_, $node instanceof Scalar\Int_, $node instanceof Scalar\Float_,
-            $node instanceof Scalar\MagicConst, $node instanceof Node\InterpolatedStringPart => false,
-            $node instanceof Expr\ConstFetch, $node instanceof Expr\ClassConstFetch => false,
-            $node instanceof Expr\Cast\Int_, $node instanceof Expr\Cast\Double, $node instanceof Expr\Cast\Bool_ => false,
-            $node instanceof Expr\Variable => ! (is_string($node->name) && $this->scopeHas('literal', $node->name)),
-            $node instanceof Expr\BinaryOp\Concat => $this->isDynamic($node->left) || $this->isDynamic($node->right),
-            $node instanceof Expr\BinaryOp\Coalesce => $this->isDynamic($node->left) || $this->isDynamic($node->right),
-            $node instanceof Expr\Ternary => $this->isDynamic($node->if ?? $node->cond) || $this->isDynamic($node->else),
-            $node instanceof Scalar\InterpolatedString => array_any($node->parts, fn (Node $part) => $this->isDynamic($part)),
-            $node instanceof Expr\FuncCall => ! in_array(Ast::functionName($node), self::SANITIZERS, true),
-            default => true,
+            $node instanceof Scalar\MagicConst, $node instanceof Node\InterpolatedStringPart => 0,
+            $node instanceof Expr\ConstFetch, $node instanceof Expr\ClassConstFetch => 0,
+            $node instanceof Expr\Cast\Int_, $node instanceof Expr\Cast\Double, $node instanceof Expr\Cast\Bool_ => 0,
+            $node instanceof Expr\Variable => is_string($node->name) ? $this->state()->dynamic[$node->name] ?? Sink::ALL : Sink::ALL,
+            $node instanceof Expr\BinaryOp\Concat, $node instanceof Expr\BinaryOp\Coalesce => $this->dynamic($node->left) | $this->dynamic($node->right),
+            $node instanceof Expr\Ternary => $this->dynamic($node->if ?? $node->cond) | $this->dynamic($node->else),
+            $node instanceof Scalar\InterpolatedString => array_reduce($node->parts, fn (int $sinks, Node $part) => $sinks | $this->dynamic($part), 0),
+            $node instanceof Expr\FuncCall => $this->unprotectedSinks($node),
+            default => Sink::ALL,
         };
+    }
+
+    /**
+     * The sinks a function's return value can still be dangerous for,
+     * whatever goes in: 0 for a full sanitizer, all for an unknown function.
+     */
+    private function unprotectedSinks(Expr\FuncCall $node): int
+    {
+        $name = Ast::functionName($node);
+
+        if (in_array($name, self::SANITIZERS, true)) {
+            return 0;
+        }
+
+        $protected = self::PARTIAL_SANITIZERS[$name] ?? [];
+
+        if ($name === 'filter_var') {
+            $filter = Ast::arg($node, 1, 'filter');
+            $filter = $filter instanceof Expr\ConstFetch ? strtoupper($filter->name->getLast()) : ($filter === null ? 'FILTER_DEFAULT' : '');
+
+            if (! isset(self::PARTIAL_FILTERS[$filter])) {
+                return 0;
+            }
+
+            $protected = self::PARTIAL_FILTERS[$filter];
+        }
+
+        return array_reduce($protected, fn (int $sinks, Sink $sink) => $sinks & ~$sink->value, Sink::ALL);
     }
 
     /**
@@ -219,8 +573,8 @@ final class Taint
     public function isRequest(?Node $node): bool
     {
         return match (true) {
-            $node instanceof Expr\Variable => is_string($node->name) && $this->scopeHas('requests', $node->name),
-            $node instanceof Expr\FuncCall => Ast::functionName($node) === 'request' && $node->getArgs() === [],
+            $node instanceof Expr\Variable => is_string($node->name) && isset($this->state()->requests[$node->name]),
+            $node instanceof Expr\FuncCall => Ast::functionName($node) === 'request' && $node->args === [],
             $node instanceof Expr\PropertyFetch => $node->name instanceof Node\Identifier && $node->name->toString() === 'request',
             $node instanceof Expr\StaticCall => Ast::className($node) === 'Request' && Ast::methodName($node) === 'instance',
             // Yii::$app->getRequest(), Symfony $requestStack->getCurrentRequest() / getMainRequest()
@@ -253,14 +607,7 @@ final class Taint
         $tested = Ast::arg($condition, 0);
         $list = Ast::arg($condition, 1);
 
-        return $tested !== null && ($list instanceof Expr\Array_ || ! $this->isTainted($list)) ? $this->withoutCasts($tested) : null;
-    }
-
-    private function guardedVariable(Expr $condition): ?string
-    {
-        $tested = $this->allowListedExpression($condition);
-
-        return $tested instanceof Expr\Variable && is_string($tested->name) ? $tested->name : null;
+        return $tested !== null && ($list instanceof Expr\Array_ || $this->taint($list) === 0) ? $this->withoutCasts($tested) : null;
     }
 
     private function withoutCasts(Expr $node): Expr
@@ -277,85 +624,85 @@ final class Taint
         return $this->printer ??= new Standard;
     }
 
-    private function taintedDimFetch(Expr\ArrayDimFetch $node): bool
+    private function dimFetchTaint(Expr\ArrayDimFetch $node): int
     {
         // Only the request-derived parts of $_SERVER come from the client.
         if ($node->var instanceof Expr\Variable && $node->var->name === '_SERVER') {
             return ! $node->dim instanceof Scalar\String_
-                || preg_match('/^(HTTP_|REQUEST_URI|QUERY_STRING|PATH_INFO|PHP_SELF|ORIG_PATH_INFO|CONTENT_TYPE|argv)/', $node->dim->value) === 1;
+                || preg_match('/^(HTTP_|REQUEST_URI|QUERY_STRING|PATH_INFO|PHP_SELF|ORIG_PATH_INFO|CONTENT_TYPE|argv)/', $node->dim->value) === 1
+                ? Sink::ALL : 0;
         }
 
-        return $this->isTainted($node->var) || $this->isRequest($node->var);
+        return $this->isRequest($node->var) ? Sink::ALL : $this->taint($node->var);
     }
 
-    private function taintedFuncCall(Expr\FuncCall $node): bool
+    private function funcCallTaint(Expr\FuncCall $node): int
     {
         $name = Ast::functionName($node);
 
-        if ($name === null) {
-            return false;
+        if ($name === null || $node->isFirstClassCallable()) {
+            return 0;
         }
 
         if ($name === 'request') {
-            return $node->getArgs() !== [];
+            return $node->getArgs() !== [] ? Sink::ALL : 0;
         }
 
         if ($name === 'old' || $name === 'file_get_contents' && $this->isPhpInput(Ast::arg($node, 0))) {
-            return true;
+            return Sink::ALL;
         }
 
-        if (in_array($name, self::SANITIZERS, true) || $node->isFirstClassCallable()) {
-            return false;
-        }
-
-        return $this->anyTainted(array_map(fn (Node\Arg $arg) => $arg->value, $node->getArgs()));
+        return $this->unprotectedSinks($node) & $this->argumentTaint($node);
     }
 
-    private function taintedMethodCall(Expr\MethodCall|Expr\NullsafeMethodCall $node): bool
+    private function methodCallTaint(Expr\MethodCall|Expr\NullsafeMethodCall $node): int
     {
         $method = Ast::methodName($node);
 
         if (in_array($method, self::UNIVERSAL_SOURCE_METHODS, true)) {
-            return true;
+            return Sink::ALL;
         }
 
         if (in_array($method, self::SANITIZING_METHODS, true)) {
-            return false;
+            return 0;
         }
 
         if ($this->isRequest($node->var)) {
-            return in_array($method, self::SOURCE_METHODS, true);
+            return in_array($method, self::SOURCE_METHODS, true) ? Sink::ALL : 0;
         }
 
         // Fluent chains on tainted values (Stringable, Collection...) stay tainted.
-        return $this->isTainted($node->var);
+        return $this->taint($node->var);
     }
 
-    private function taintedStaticCall(Expr\StaticCall $node): bool
+    private function staticCallTaint(Expr\StaticCall $node): int
     {
         $class = Ast::className($node);
         $method = Ast::methodName($node);
 
         if ($class === 'Request' || $class === 'Input') {
-            return in_array($method, self::SOURCE_METHODS, true);
+            return in_array($method, self::SOURCE_METHODS, true) ? Sink::ALL : 0;
         }
 
         if (in_array($class, ['Str', 'Arr', 'Collection', 'Stringable'], true) && ! in_array($method, self::SANITIZING_METHODS, true)) {
-            return $this->anyTainted(array_map(fn (Node\Arg $arg) => $arg->value, $node->getArgs()));
+            return $this->argumentTaint($node);
         }
 
-        return false;
+        return 0;
+    }
+
+    private function argumentTaint(Expr\FuncCall|Expr\StaticCall $node): int
+    {
+        // Str::lower(...) is a closure, not a call.
+        return $node->isFirstClassCallable() ? 0 : $this->anyTaint(array_map(fn (Node\Arg $arg) => $arg->value, $node->getArgs()));
     }
 
     private function assign(Expr $target, Expr $value, bool $append): void
     {
-        $tainted = $this->isTainted($value);
-        $request = $this->isRequest($value);
-        $validated = $this->isValidated($value);
-        $literal = ! $this->isDynamic($value);
+        $sinks = $this->taint($value);
 
         if ($target instanceof Expr\List_ || $target instanceof Expr\Array_) {
-            $this->markTargets($target, $tainted);
+            $this->markTargets($target, $sinks);
 
             return;
         }
@@ -366,40 +713,46 @@ final class Taint
             return;
         }
 
-        $scope = &$this->scopes[$this->current()];
-        $whole = $target instanceof Expr\Variable && ! $append;
+        $dynamic = $this->dynamic($value);
+        $request = $this->isRequest($value);
+        $validated = $this->isValidated($value);
+        $unfiltered = $this->isUnfilteredInput($value);
+        $state = $this->state();
 
-        if ($tainted) {
-            $scope['tainted'][$name] = true;
-        } elseif ($whole) {
-            unset($scope['tainted'][$name]);
-        }
-
-        if ($validated && $whole) {
-            $scope['validated'][$name] = true;
-        } elseif ($whole) {
-            unset($scope['validated'][$name]);
-        }
-
-        if ($request && $whole) {
-            $scope['requests'][$name] = true;
-        } elseif ($whole) {
-            unset($scope['requests'][$name]);
-        }
-
-        if ($literal && ($whole || isset($scope['literal'][$name]))) {
-            $scope['literal'][$name] = true;
+        // $x .= $value and $x['key'] = $value add to what $x already holds.
+        if ($append || ! $target instanceof Expr\Variable) {
+            $sinks |= $state->tainted[$name] ?? 0;
+            $state->dynamic[$name] = $dynamic | ($state->dynamic[$name] ?? Sink::ALL);
         } else {
-            unset($scope['literal'][$name]);
+            $state->dynamic[$name] = $dynamic;
+            unset($state->validated[$name], $state->requests[$name], $state->unfiltered[$name]);
+
+            if ($validated) {
+                $state->validated[$name] = true;
+            }
+
+            if ($request) {
+                $state->requests[$name] = true;
+            }
+
+            if ($unfiltered) {
+                $state->unfiltered[$name] = true;
+            }
+        }
+
+        if ($sinks !== 0) {
+            $state->tainted[$name] = $sinks;
+        } else {
+            unset($state->tainted[$name]);
         }
     }
 
-    private function markTargets(Node $target, bool $tainted): void
+    private function markTargets(Node $target, int $sinks): void
     {
         if ($target instanceof Expr\List_ || $target instanceof Expr\Array_) {
             foreach ($target->items as $item) {
                 if ($item !== null) {
-                    $this->markTargets($item->value, $tainted);
+                    $this->markTargets($item->value, $sinks);
                 }
             }
 
@@ -412,11 +765,11 @@ final class Taint
             return;
         }
 
-        $scope = &$this->scopes[$this->current()];
-        unset($scope['literal'][$name]);
+        $state = $this->state();
+        unset($state->dynamic[$name], $state->unfiltered[$name]);
 
-        if ($tainted) {
-            $scope['tainted'][$name] = true;
+        if ($sinks !== 0) {
+            $state->tainted[$name] = $sinks | ($state->tainted[$name] ?? 0);
         }
     }
 
@@ -451,30 +804,24 @@ final class Taint
     /**
      * @param  array<int, Node|null>  $nodes
      */
-    private function anyTainted(array $nodes): bool
+    private function anyTaint(array $nodes): int
     {
-        return array_any($nodes, fn (?Node $node) => $this->isTainted($node));
+        return array_reduce($nodes, fn (int $sinks, ?Node $node) => $sinks | $this->taint($node), 0);
     }
 
-    /**
-     * @param  'tainted'|'requests'|'literal'|'validated'  $set
-     */
-    private function scopeHas(string $set, string $name): bool
+    private function state(): FlowState
     {
-        return isset($this->scopes[$this->current()][$set][$name]);
+        return $this->scopes[$this->current()];
+    }
+
+    private function setState(FlowState $state): void
+    {
+        array_pop($this->scopes);
+        $this->scopes[] = $state;
     }
 
     private function current(): int
     {
         return count($this->scopes) - 1;
-    }
-
-    /**
-     * @param  array<string, true>  $requests
-     * @return array{tainted: array<string, true>, requests: array<string, true>, literal: array<string, true>, validated: array<string, true>}
-     */
-    private function emptyScope(array $requests = []): array
-    {
-        return ['tainted' => [], 'requests' => $requests, 'literal' => [], 'validated' => []];
     }
 }

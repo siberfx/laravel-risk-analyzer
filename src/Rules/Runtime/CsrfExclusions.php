@@ -99,11 +99,11 @@ final class CsrfExclusions extends AbstractProjectRule
         $patterns = [];
 
         foreach (self::CLASSES as $class) {
-            if (! class_exists($class)) {
+            $reflection = $this->reflect($class);
+
+            if ($reflection === null) {
                 continue;
             }
-
-            $reflection = new ReflectionClass($class);
 
             if ($reflection->hasProperty('neverVerify')) {
                 $patterns = [...$patterns, ...(array) $reflection->getProperty('neverVerify')->getValue()];
@@ -115,6 +115,14 @@ final class CsrfExclusions extends AbstractProjectRule
         }
 
         return array_values(array_unique(array_filter($patterns, 'is_string')));
+    }
+
+    /**
+     * @return ReflectionClass<object>|null
+     */
+    private function reflect(string $class): ?ReflectionClass
+    {
+        return class_exists($class) ? new ReflectionClass($class) : null;
     }
 
     private function staticValue(string $property): mixed

@@ -46,9 +46,9 @@ final class HardcodedSecret extends AbstractCodeRule
     public function inspect(Node $node, FileScope $file): iterable
     {
         if ($node instanceof String_) {
-            $label = Secrets::tokenFormat($node->value);
+            $label = Secrets::findToken($node->value, $this->allow);
 
-            if ($label !== null && ! in_array($node->value, $this->allow, true)) {
+            if ($label !== null) {
                 yield $this->report($file, $node, "{$label} committed in source.", null,
                     'Revoke and rotate the credential, then load it from the environment: env() in a config file, config() in code.',
                     ['type' => $label]);

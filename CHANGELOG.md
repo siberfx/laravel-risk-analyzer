@@ -2,6 +2,29 @@
 
 All notable changes to this package are documented here.
 
+## [2.11.0] - 2026-12-28
+
+This release fixes cases where the scanner reported nothing for vulnerable code. Expect new findings in existing projects; review them, then fix or baseline them.
+
+### Fixed
+- **Input is followed through branches.** A default set in one branch (`if ($x === null) { $x = '1'; }`, an `else`, a `switch` case, a loop or a `catch`) no longer hides the input that reaches a sink on another path.
+- **Sanitizers only count for what they protect.** `strip_tags()`, `htmlspecialchars()` and `e()` no longer make a value safe for SQL, shell commands, paths or redirects; `basename()` is safe for paths and URLs, not for SQL, commands or output; `escapeshellarg()` only for commands; `filter_var()` depends on its filter (`FILTER_VALIDATE_URL` does not stop SSRF, no filter does nothing).
+- `mass-assignment` follows `$data = $request->all(); User::create($data);`.
+- **A first-class callable such as `Str::lower(...)` crashed the code rules**, and the crash dropped the code findings of every file. The crash is fixed, and a failure in one file no longer affects the others.
+- `vulnerable-dependency` reports an advisory as medium when OSV lists it but its details cannot be loaded. It used to be dropped silently.
+- A new copy of a baselined line in the same file is reported. Baselines now store a `count` per finding. Files written by older versions keep accepting every copy until you run `risk-analyzer:baseline` again.
+- `hardcoded-secret` and `frontend-secret` find provider tokens inside longer strings, such as `Bearer ghp_...` or a clone URL.
+- SARIF reports contain the installed package version instead of `1.0.0`.
+- The README states the right number of rules (50).
+
+### Changed
+- `parse-error` and `scanner-error` are high instead of info, so a scan that could not check a file or run a rule fails by default. Use `rules.severity` to change that, e.g. `'parse-error' => 'info'`.
+- Fewer false positives after a check: values compared with literals, `in_array()` allow-lists, `is_numeric()`, `ctype_*()` and anchored `preg_match()` patterns are safe where the check holds, in raw SQL too.
+
+### Added
+- `runtime.service_timeout` (default 5 seconds): how long `unsupported-runtime` waits for the database and Redis servers.
+- `Siberfx\RiskAnalyzer\Code\Sink` for custom rules: `$file->taint->isTainted($value, Sink::Html)`, or override `sink()` in an `AbstractCodeRule`. Calls without a sink behave as before.
+
 ## [2.10.1] - 2026-11-22
 
 ### Fixed

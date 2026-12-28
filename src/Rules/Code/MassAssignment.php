@@ -12,9 +12,6 @@ use Siberfx\RiskAnalyzer\Severity;
 
 final class MassAssignment extends AbstractCodeRule
 {
-    /** Request methods that return every submitted field. */
-    private const array UNFILTERED = ['all', 'input', 'post', 'json', 'except', 'collect', 'getpayload'];
-
     private const array WRITE_METHODS = [
         'create', 'fill', 'update', 'forcefill', 'forcecreate', 'firstorcreate', 'updateorcreate', 'insert',
         'createquietly', 'forcecreatequietly', 'updatequietly',
@@ -67,7 +64,7 @@ final class MassAssignment extends AbstractCodeRule
             ? Ast::arg($node, 1, 'values')
             : Ast::arg($node, 0, 'attributes');
 
-        if ($attributes === null || ! $this->isUnfilteredInput($attributes, $file)) {
+        if ($attributes === null || ! $file->taint->isUnfilteredInput($attributes)) {
             return;
         }
 
@@ -107,22 +104,6 @@ final class MassAssignment extends AbstractCodeRule
                 }
             }
         }
-    }
-
-    private function isUnfilteredInput(Expr $value, FileScope $file): bool
-    {
-        // request()->all(), $request->except('x'), $request->input() without a key
-        if (($value instanceof Expr\MethodCall || $value instanceof Expr\NullsafeMethodCall) && $file->taint->isRequest($value->var)) {
-            $method = Ast::methodName($value);
-
-            return in_array($method, self::UNFILTERED, true) && ($method !== 'input' && $method !== 'post' && $method !== 'json' || $value->getArgs() === []);
-        }
-
-        if ($value instanceof Expr\StaticCall && Ast::className($value) === 'Request') {
-            return in_array(Ast::methodName($value), ['all', 'except'], true);
-        }
-
-        return $value instanceof Expr\Variable && in_array($value->name, ['_POST', '_REQUEST', '_GET'], true);
     }
 
     private function isModel(Stmt\Class_ $class): bool

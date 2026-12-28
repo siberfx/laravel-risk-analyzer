@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class CodeExecution extends AbstractCodeRule
@@ -30,6 +31,11 @@ final class CodeExecution extends AbstractCodeRule
         return Severity::Critical;
     }
 
+    protected function sink(): Sink
+    {
+        return Sink::Code;
+    }
+
     public function inspect(Node $node, FileScope $file): iterable
     {
         if ($node instanceof Expr\Eval_) {
@@ -43,7 +49,7 @@ final class CodeExecution extends AbstractCodeRule
             return;
         }
 
-        if ($node instanceof Expr\Include_ && $file->taint->isTainted($node->expr)) {
+        if ($node instanceof Expr\Include_ && $file->taint->isTainted($node->expr, Sink::Path)) {
             yield $this->report($file, $node, 'Request input decides which file is included and executed.', null,
                 'Map the input to a fixed list of files instead of building the path from it.');
 
@@ -67,7 +73,7 @@ final class CodeExecution extends AbstractCodeRule
             default => null,
         };
 
-        if ($callable instanceof Expr && $file->taint->isTainted($callable)) {
+        if ($callable instanceof Expr && $file->taint->isTainted($callable, $this->sink())) {
             yield $this->report($file, $node, 'Request input chooses the function that gets called.', Severity::High,
                 'Resolve the input through an allow-list of callables.');
         }

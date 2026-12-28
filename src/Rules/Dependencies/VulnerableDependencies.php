@@ -113,7 +113,11 @@ final class VulnerableDependencies extends AbstractProjectRule
                     continue;
                 }
 
-                $fix = $advisory['fixed'] !== null ? "Upgrade to {$advisory['fixed']} or later." : 'No fixed version is published yet; check the advisory for workarounds.';
+                $fix = match (true) {
+                    ! $advisory['complete'] => 'The severity and fixed version are unknown because OSV did not return the details; run the scan again or read the advisory.',
+                    $advisory['fixed'] !== null => "Upgrade to {$advisory['fixed']} or later.",
+                    default => 'No fixed version is published yet; check the advisory for workarounds.',
+                };
                 $command = match (basename($package['source'])) {
                     'composer.lock', 'installed.json' => "composer update {$package['name']} --with-dependencies",
                     'yarn.lock' => "yarn up {$package['name']}@^{$advisory['fixed']}, or yarn upgrade on Yarn 1",

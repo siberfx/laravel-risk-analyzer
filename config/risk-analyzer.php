@@ -187,7 +187,8 @@ return [
     | 'node' checks Node versions pinned in the project; 'node_binary' is
     | also asked for its version (false to skip). 'services' asks the
     | database and Redis servers the app uses for their versions in
-    | production (a separate connection with a 5 second timeout).
+    | production, over a separate connection that gives up after
+    | 'service_timeout' seconds.
     |
     */
 
@@ -199,6 +200,7 @@ return [
         'node' => true,
         'node_binary' => 'node',
         'services' => true,
+        'service_timeout' => 5,
     ],
 
     /*

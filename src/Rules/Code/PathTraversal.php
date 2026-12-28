@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class PathTraversal extends AbstractCodeRule
@@ -45,6 +46,11 @@ final class PathTraversal extends AbstractCodeRule
         return Severity::High;
     }
 
+    protected function sink(): Sink
+    {
+        return Sink::Path;
+    }
+
     public function inspect(Node $node, FileScope $file): iterable
     {
         $function = Ast::functionName($node);
@@ -55,7 +61,7 @@ final class PathTraversal extends AbstractCodeRule
             default => null,
         };
 
-        if ($path !== null && $file->taint->isTainted($path)) {
+        if ($path !== null && $file->taint->isTainted($path, $this->sink())) {
             yield $this->report($file, $node, 'A filesystem path is built from request input.', null,
                 'Never use client file names: store uploads with ->store() (random name) and look files up by id. When a name is required, take basename() and check realpath() stays inside the intended directory.');
         }

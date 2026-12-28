@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class ServerSideRequestForgery extends AbstractCodeRule
@@ -32,6 +33,11 @@ final class ServerSideRequestForgery extends AbstractCodeRule
         return Severity::High;
     }
 
+    protected function sink(): Sink
+    {
+        return Sink::Url;
+    }
+
     public function inspect(Node $node, FileScope $file): iterable
     {
         $url = match (true) {
@@ -42,7 +48,7 @@ final class ServerSideRequestForgery extends AbstractCodeRule
             default => null,
         };
 
-        if ($url !== null && $file->taint->isTainted($url)) {
+        if ($url !== null && $file->taint->isTainted($url, $this->sink())) {
             yield $this->report($file, $node, 'An outgoing HTTP request is sent to a URL taken from request input.', null,
                 'Allow-list the hosts you call, resolve the host and reject private, loopback and link-local addresses (169.254.169.254), and disable redirects.');
         }

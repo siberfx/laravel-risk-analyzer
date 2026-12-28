@@ -6,6 +6,7 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use Siberfx\RiskAnalyzer\Code\Ast;
 use Siberfx\RiskAnalyzer\Code\FileScope;
+use Siberfx\RiskAnalyzer\Code\Sink;
 use Siberfx\RiskAnalyzer\Severity;
 
 final class CommandInjection extends AbstractCodeRule
@@ -30,6 +31,11 @@ final class CommandInjection extends AbstractCodeRule
     public function severity(): Severity
     {
         return Severity::Critical;
+    }
+
+    protected function sink(): Sink
+    {
+        return Sink::Shell;
     }
 
     public function inspect(Node $node, FileScope $file): iterable

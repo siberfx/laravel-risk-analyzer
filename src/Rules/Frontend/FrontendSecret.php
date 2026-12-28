@@ -74,9 +74,9 @@ final class FrontendSecret extends AbstractFrontendRule
         // Every string literal, for provider token formats.
         foreach ($file->matches('/([\'"`])((?:\\\\.|(?!\1)[^\\\\\n])*)\1/') as $match) {
             $value = $match['groups'][2];
-            $label = Secrets::tokenFormat($value);
+            $label = Secrets::findToken($value, $this->allow);
 
-            if ($label === null || in_array($value, $this->allow, true)) {
+            if ($label === null) {
                 continue;
             }
 

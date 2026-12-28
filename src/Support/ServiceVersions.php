@@ -16,8 +16,6 @@ final class ServiceVersions
 {
     private const string PROBE = 'risk-analyzer-probe';
 
-    private const int TIMEOUT = 5;
-
     /**
      * @return list<array{product: string, label: string, version: string, source: string}>
      */
@@ -98,7 +96,7 @@ final class ServiceVersions
             $connection = $manager->build([
                 ...$config,
                 'name' => self::PROBE,
-                'options' => array_replace((array) ($config['options'] ?? []), [PDO::ATTR_TIMEOUT => self::TIMEOUT]),
+                'options' => array_replace((array) ($config['options'] ?? []), [PDO::ATTR_TIMEOUT => self::timeout($context)]),
             ]);
 
             $reported = (string) $connection->scalar($config['driver'] === 'pgsql' ? 'show server_version' : 'select version()');
@@ -115,6 +113,11 @@ final class ServiceVersions
         $parsed = self::parseDatabase((string) $config['driver'], $reported);
 
         return $parsed === null ? null : [...$parsed, 'source' => "connection '{$name}'"];
+    }
+
+    private static function timeout(ScanContext $context): int
+    {
+        return max(1, (int) $context->config('runtime.service_timeout', 5));
     }
 
     /**
@@ -149,7 +152,7 @@ final class ServiceVersions
         try {
             $manager = new RedisManager($context->app, (string) ($redis['client'] ?? 'phpredis'), [
                 'options' => (array) ($redis['options'] ?? []),
-                self::PROBE => [...$redis[$name], 'timeout' => self::TIMEOUT, 'read_timeout' => self::TIMEOUT],
+                self::PROBE => [...$redis[$name], 'timeout' => self::timeout($context), 'read_timeout' => self::timeout($context)],
             ]);
             $info = $manager->connection(self::PROBE)->command('info', ['server']);
             $manager->purge(self::PROBE);

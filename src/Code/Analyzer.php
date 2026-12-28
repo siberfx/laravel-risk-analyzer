@@ -14,6 +14,7 @@ use Siberfx\RiskAnalyzer\Contracts\CodeRule;
 use Siberfx\RiskAnalyzer\Finding;
 use Siberfx\RiskAnalyzer\ScanContext;
 use Siberfx\RiskAnalyzer\Severity;
+use Throwable;
 
 /**
  * Parses each PHP file once and walks its AST, offering every node to every
@@ -47,8 +48,20 @@ final class Analyzer
 
             $source = $context->read($path);
 
-            if ($source !== null) {
+            if ($source === null) {
+                continue;
+            }
+
+            try {
                 array_push($findings, ...$this->analyseSource($path, $source, $rules));
+            } catch (Throwable $exception) {
+                // One file must not hide the findings of the others.
+                $findings[] = new Finding(
+                    rule: 'scanner-error',
+                    severity: Severity::High,
+                    message: 'The code rules failed on this file and it was not analysed: '.$exception->getMessage(),
+                    file: $path,
+                );
             }
         }
 
@@ -66,7 +79,7 @@ final class Analyzer
         } catch (Error $error) {
             return [new Finding(
                 rule: 'parse-error',
-                severity: Severity::Info,
+                severity: Severity::High,
                 message: 'File could not be parsed and was not analysed: '.$error->getRawMessage(),
                 file: $path,
                 line: $error->getStartLine() > 0 ? $error->getStartLine() + $lineOffset : null,

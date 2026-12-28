@@ -82,7 +82,7 @@ it('skips sqlite and unreachable servers quickly, and leaves no probe connection
 
     $started = microtime(true);
 
-    expect(ServiceVersions::detect(new ScanContext(app(), base_path(), [])))->toBe([])
-        ->and(microtime(true) - $started)->toBeLessThan(12)
+    expect(ServiceVersions::detect(new ScanContext(app(), base_path(), ['runtime' => ['service_timeout' => 1]])))->toBe([])
+        ->and(microtime(true) - $started)->toBeLessThan(6)
         ->and(array_keys(DB::getConnections()))->not->toContain('risk-analyzer-probe');
 });

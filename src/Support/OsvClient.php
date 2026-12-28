@@ -29,7 +29,7 @@ final class OsvClient
      * Advisories affecting each package, keyed like the input.
      *
      * @param  array<string, array{ecosystem: string, name: string, version: string}>  $packages
-     * @return array<string, list<array{id: string, aliases: list<string>, summary: string, severity: Severity, fixed: ?string, url: string}>>
+     * @return array<string, list<array{id: string, aliases: list<string>, summary: string, severity: Severity, fixed: ?string, url: string, complete: bool}>>
      */
     public function vulnerabilities(array $packages): array
     {
@@ -39,9 +39,11 @@ final class OsvClient
 
         foreach ($ids as $key => $vulnIds) {
             foreach ($vulnIds as $id) {
-                if (isset($details[$id])) {
-                    $results[$key][] = $this->summarise($details[$id], $packages[$key]);
-                }
+                // The package is known to be affected even when the details request failed.
+                $results[$key][] = [
+                    ...$this->summarise($details[$id] ?? ['id' => $id, 'summary' => 'Advisory details could not be loaded'], $packages[$key]),
+                    'complete' => isset($details[$id]),
+                ];
             }
         }
 
