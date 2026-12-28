@@ -21,10 +21,10 @@
     "type": "library",
     "authors": [
         {
-            "name": "Selim Görmüş",
+            "name": "Selim Görmüş (siberfx)",
             "email": "info@siberfx.com",
             "homepage": "https://siberfx.com",
-            "role": "Developer"
+            "role": "Software Solution Architect"
         }
     ],
     "require": {
